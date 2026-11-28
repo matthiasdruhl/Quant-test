@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from quant_test.data.raw_archive import LocalRawArchive
+from quant_test.data.raw_archive import LocalRawArchive, PayloadCorruptError, PayloadMissingError
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "capture_edgar_pilot.py"
 SPEC = importlib.util.spec_from_file_location("quant_edgar_capture_tests", SCRIPT)
@@ -80,7 +80,7 @@ def test_capture_reopens_exact_payload_and_keeps_acceptance_separate(
     acceptance: str,
 ) -> None:
     connection = _serve(monkeypatch, _wire(payload))
-    clock = Mock()
+    clock = Mock(wraps=datetime)
     clock.now.side_effect = (REQUEST_TIME, COMPLETION_TIME)
     monkeypatch.setattr(capture_edgar_pilot, "datetime", clock)
     archive_path = tmp_path.resolve()
@@ -91,7 +91,10 @@ def test_capture_reopens_exact_payload_and_keeps_acceptance_separate(
     )
     connection.close.assert_called_once_with()
     archive = LocalRawArchive(archive_path)
-    record = json.loads(archive.get(receipt_digest))
+    verified = capture_edgar_pilot.verify_capture(archive, role, receipt_digest)
+    assert verified == archive.get(receipt_digest)
+    connection.request.assert_called_once()
+    record = json.loads(verified)
     assert record["source_url"] == f"https://www.sec.gov{path}"
     assert record["accession"] == accession
     assert record["form"] == form
@@ -127,3 +130,110 @@ def test_capture_rejects_bad_response_without_publishing(
         capture_edgar_pilot.capture(LocalRawArchive(tmp_path.resolve()), "original", USER_AGENT)
     assert not list(tmp_path.iterdir())
     connection.close.assert_called_once_with()
+
+
+def _store(archive: LocalRawArchive, payload: bytes) -> str:
+    digest = hashlib.sha256(payload).hexdigest()
+    archive.put(digest, payload)
+    return digest
+
+
+def _original_record(payload_digest: str) -> dict[str, object]:
+    return {
+        "schema": "edgar-pilot-capture-v1",
+        "source_url": (
+            "https://www.sec.gov/Archives/edgar/data/927628/"
+            "000119312525122059/0001193125-25-122059.txt"
+        ),
+        "reuse_policy_url": "https://www.sec.gov/about/webmaster-frequently-asked-questions",
+        "accession": "0001193125-25-122059",
+        "cik": "0000927628",
+        "form": "8-K",
+        "sec_acceptance_label": "20250519060528",
+        "request_started_at_utc": "2026-11-28T01:00:00.000130+00:00",
+        "response_completed_at_utc": "2026-11-28T01:00:00.000850+00:00",
+        "content_bytes": len(ORIGINAL),
+        "content_sha256": payload_digest,
+    }
+
+
+def _record_bytes(record: dict[str, object]) -> bytes:
+    return json.dumps(record, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def test_verify_cli_reopens_the_original_without_network_or_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive_path = tmp_path.resolve()
+    archive = LocalRawArchive(archive_path)
+    payload_digest = _store(archive, ORIGINAL)
+    expected = _record_bytes(_original_record(payload_digest))
+    record_digest = _store(archive, expected)
+    connect = Mock(side_effect=AssertionError("verification must be offline"))
+    monkeypatch.setattr(capture_edgar_pilot, "HTTPSConnection", connect)
+    monkeypatch.setattr(
+        "sys.argv",
+        [str(SCRIPT), "original", "--archive", str(archive_path), "--verify", record_digest],
+    )
+
+    capture_edgar_pilot.main()
+
+    assert capsys.readouterr().out == expected.decode("ascii") + "\n"
+    assert {entry.name for entry in archive_path.iterdir()} == {record_digest, payload_digest}
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("source_url", "https://example.invalid", "differs from the canonical record"),
+        ("sec_acceptance_label", "20250522160516", "differs from the canonical record"),
+        ("content_bytes", True, "differs from the canonical record"),
+        ("request_started_at_utc", "2026-11-28T01:00:00.000130", "canonical UTC timestamp"),
+        ("response_completed_at_utc", "2026-11-28T01:00:00.000850Z", "canonical UTC timestamp"),
+        ("response_completed_at_utc", "2026-11-28T01:00:00.000129+00:00", "before the request"),
+    ],
+)
+def test_verify_rejects_rehashed_inconsistent_metadata(
+    tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    archive = LocalRawArchive(tmp_path.resolve())
+    record = _original_record(_store(archive, ORIGINAL))
+    record[field] = value
+    record_digest = _store(archive, _record_bytes(record))
+
+    with pytest.raises(ValueError, match=message):
+        capture_edgar_pilot.verify_capture(archive, "original", record_digest)
+
+
+def test_verify_rejects_wrong_payload_and_duplicate_fields(tmp_path: Path) -> None:
+    archive = LocalRawArchive(tmp_path.resolve())
+    wrong_payload = _original_record(_store(archive, AMENDMENT))
+    with pytest.raises(ValueError, match="expected accession"):
+        capture_edgar_pilot.verify_capture(
+            archive, "original", _store(archive, _record_bytes(wrong_payload))
+        )
+
+    record = _record_bytes(_original_record(_store(archive, ORIGINAL)))
+    duplicate = b'{"form":"8-K",' + record[1:]
+    with pytest.raises(ValueError, match="differs from the canonical record"):
+        capture_edgar_pilot.verify_capture(archive, "original", _store(archive, duplicate))
+
+
+def test_verify_fails_when_a_record_or_payload_cannot_be_reopened(tmp_path: Path) -> None:
+    archive_path = tmp_path.resolve()
+    archive = LocalRawArchive(archive_path)
+    payload_digest = hashlib.sha256(ORIGINAL).hexdigest()
+    record = _record_bytes(_original_record(payload_digest))
+    record_digest = hashlib.sha256(record).hexdigest()
+
+    with pytest.raises(PayloadMissingError, match=record_digest):
+        capture_edgar_pilot.verify_capture(archive, "original", record_digest)
+
+    archive.put(record_digest, record)
+    with pytest.raises(PayloadMissingError, match=payload_digest):
+        capture_edgar_pilot.verify_capture(archive, "original", record_digest)
+
+    (archive_path / payload_digest).write_bytes(AMENDMENT)
+    with pytest.raises(PayloadCorruptError, match=payload_digest):
+        capture_edgar_pilot.verify_capture(archive, "original", record_digest)
