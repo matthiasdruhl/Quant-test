@@ -6,13 +6,45 @@ This module validates timestamp awareness; it cannot verify vendor provenance.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timezone
+from zoneinfo import ZoneInfo
 
 
 def _require_aware(value: datetime, name: str) -> None:
     """Reject missing, non-datetime, and timezone-ambiguous inputs."""
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")
+
+
+def normalize_utc_instant(value: datetime, name: str) -> datetime:
+    """Validate a reopenable civil time and return its plain UTC instant."""
+    if type(value) is not datetime:
+        raise ValueError(f"{name} must be a standard datetime")
+    zone = value.tzinfo
+    if zone is UTC or type(zone) is timezone:
+        pass
+    elif type(zone) is ZoneInfo and isinstance(zone.key, str):
+        try:
+            replayed = value.replace(tzinfo=ZoneInfo(zone.key))
+        except (KeyError, ValueError) as error:
+            raise ValueError(f"{name} requires a reopenable ZoneInfo key") from error
+        if replayed.utcoffset() != value.utcoffset() or replayed.tzname() != value.tzname():
+            raise ValueError(f"{name} ZoneInfo key does not reproduce zone rules")
+    else:
+        raise ValueError(f"{name} requires UTC, timezone or keyed ZoneInfo")
+    if value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
+    try:
+        utc = value.astimezone(UTC)
+        roundtrip = utc.astimezone(zone)
+    except (OverflowError, ValueError) as error:
+        raise ValueError(f"{name} cannot be represented as a UTC instant") from error
+    if (
+        roundtrip.replace(tzinfo=None) != value.replace(tzinfo=None)
+        or roundtrip.utcoffset() != value.utcoffset()
+    ):
+        raise ValueError(f"{name} is a nonexistent local time")
+    return utc.replace(fold=0)
 
 
 @dataclass(frozen=True, slots=True)

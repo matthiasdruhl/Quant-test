@@ -8,12 +8,11 @@ check. An accepted receipt alone never creates an ObservationVersion.
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from re import fullmatch
 from typing import TYPE_CHECKING
-from zoneinfo import ZoneInfo
 
-from quant_test.core.time import InformationAvailability
+from quant_test.core.time import InformationAvailability, normalize_utc_instant
 from quant_test.data.admission import AcceptedAvailability
 from quant_test.data.versions import ObservationKey, ObservationVersion
 
@@ -29,36 +28,6 @@ class ObservationRecordFormatError(ValueError):
     """Malformed, unsupported, noncanonical or inconsistent metadata bytes."""
 
 
-def _utc_instant(value: datetime, name: str) -> datetime:
-    if type(value) is not datetime:
-        raise ValueError(f"{name} must be a standard datetime")
-    zone = value.tzinfo
-    if zone is UTC or type(zone) is timezone:
-        pass
-    elif type(zone) is ZoneInfo and isinstance(zone.key, str):
-        try:
-            replayed = value.replace(tzinfo=ZoneInfo(zone.key))
-        except (KeyError, ValueError) as error:
-            raise ValueError(f"{name} requires a reopenable ZoneInfo key") from error
-        if replayed.utcoffset() != value.utcoffset() or replayed.tzname() != value.tzname():
-            raise ValueError(f"{name} ZoneInfo key does not reproduce zone rules")
-    else:
-        raise ValueError(f"{name} requires UTC, timezone or keyed ZoneInfo")
-    if value.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware")
-    try:
-        utc = value.astimezone(UTC)
-        roundtrip = utc.astimezone(zone)
-    except (OverflowError, ValueError) as error:
-        raise ValueError(f"{name} cannot be represented as a UTC instant") from error
-    if (
-        roundtrip.replace(tzinfo=None) != value.replace(tzinfo=None)
-        or roundtrip.utcoffset() != value.utcoffset()
-    ):
-        raise ValueError(f"{name} is a nonexistent local time")
-    return utc.replace(fold=0)
-
-
 def _normalized_version(version: ObservationVersion) -> ObservationVersion:
     if not isinstance(version, ObservationVersion):
         raise ValueError("version must be an ObservationVersion")
@@ -69,11 +38,13 @@ def _normalized_version(version: ObservationVersion) -> ObservationVersion:
         event_at=(
             None
             if availability.event_at is None
-            else _utc_instant(availability.event_at, "event_at")
+            else normalize_utc_instant(availability.event_at, "event_at")
         ),
-        published_at=_utc_instant(availability.published_at, "published_at"),
-        source_available_at=_utc_instant(availability.source_available_at, "source_available_at"),
-        ingested_at=_utc_instant(availability.ingested_at, "ingested_at"),
+        published_at=normalize_utc_instant(availability.published_at, "published_at"),
+        source_available_at=normalize_utc_instant(
+            availability.source_available_at, "source_available_at"
+        ),
+        ingested_at=normalize_utc_instant(availability.ingested_at, "ingested_at"),
     )
     return ObservationVersion(
         version.key,
