@@ -24,8 +24,8 @@ reviewed linkage record is
 `e55dc4b609d045a4ba40f34aa6a1648066b488e78884d53e47a3a6c4d08eada1`.
 [Original primary document](https://www.sec.gov/Archives/edgar/data/927628/000119312525122059/d934475d8k.htm) · [Amendment primary document](https://www.sec.gov/Archives/edgar/data/927628/000119312525125037/d942157d8ka.htm)
 
-After each filing was archived, a single NTP exchange with NIST recorded a
-server transmission time. The response echoed the request's transmit timestamp
+For each cutoff, a recorded NTP exchange with NIST took place after the
+filing was archived. The response echoed the request's transmit timestamp
 and reported a synchronized stratum-one server. The first transmission was
 `01:10:58.188865714 UTC` and the second was `01:11:15.496853455 UTC`.
 Each pilot cutoff rounds the server transmit time up to the next second and
@@ -49,6 +49,18 @@ The replay report SHA-256 is
 `9cac39d838acef83620fb67dc32dc791f7215a9c82030c84b8d60b6e214f7b9c`.
 The complete filing bodies, capture records, clock evidence, linkage and replay
 report are retained in the local `data/edgar-filing-pilot` archive outside Git.
-This local replay used the proposed bounded selector from the working copy.
+From the repository root, run the offline verifier against that archive.
+
+```sh
+PYTHONPATH=src python scripts/replay_edgar_pilot.py --archive data/edgar-filing-pilot
+```
+
+The script verifies and reconstructs the inputs, uses the
+[proposed bounded selector](../decisions/0021-conservative-availability-bounds.md)
+for each decision time, and compares the resulting report with the archived
+report. It opens both captures to validate the recorded run before exercising
+the selector. The selector itself verifies only the chosen version's
+dependencies at each decision time.
+
 The pilot supplies filing-timing evidence. The market-data and strategy
 backtest gates remain open.
